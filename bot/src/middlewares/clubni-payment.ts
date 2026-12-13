@@ -44,6 +44,41 @@ const VIDEO_2_TRANSCRIPT = readFileSync(
 const CLUBNI_ONBOARDING_FINAL_POST_CHAT_ID = 301474421;
 const CLUBNI_ONBOARDING_FINAL_POST_MESSAGE_ID = 4213;
 
+const ACCESS_UNAVAILABLE = "Не удалось проверить подписку в Clubni. Попробуй ещё раз чуть позже.";
+const ACCESS_ENDED = "Сейчас нет действующей подписки. Нажми /start, чтобы узнать, как вступить в клуб.";
+
+// Payment events identify the subscription. They never establish current access.
+async function checkClubniAccess(event: ClubniPaymentEvent): Promise<boolean | null> {
+  try {
+    const { enabled, url, token } = config.clubniSalesReport;
+    if (!enabled) throw new Error("Clubni integration is not configured");
+    const { clubId, telegramUserId, subscriptionId } = event;
+    const response = await fetch(new URL("/internal/club-access", url), {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ clubId, telegramUserId, subscriptionId }),
+      signal: AbortSignal.timeout(5_000),
+      redirect: "error",
+    });
+    if (!response.ok) throw new Error(`Clubni returned ${response.status}`);
+    const body = await response.json() as { allowed?: unknown } | null;
+    if (typeof body?.allowed !== "boolean") throw new Error("Invalid Clubni access response");
+    return body.allowed;
+  } catch (error) {
+    logger.error("Clubni subscription check failed", {
+      error: error instanceof Error ? error.message : "Unknown error",
+    });
+    return null;
+  }
+}
+
+async function canContinueOnboarding(ctx: Context, event: ClubniPaymentEvent): Promise<boolean> {
+  const allowed = await checkClubniAccess(event);
+  if (allowed === true) return true;
+  await ctx.reply(allowed === null ? ACCESS_UNAVAILABLE : ACCESS_ENDED);
+  return false;
+}
+
 function isPrivateHumanUpdate(ctx: Context): boolean {
   return Boolean(
     ctx.from &&
@@ -161,7 +196,15 @@ export function clubniPaymentMiddleware(): MiddlewareFn<Context> {
         targetTelegramUserId !== null &&
         decision !== "ignore"
       ) {
-        if (decision === "approve") {
+        const payment = decision === "approve"
+          ? await findLatestClubniPayment(request.from.id, config.clubniPayment.clubId, clubEventRepository)
+          : null;
+        const allowed = payment ? await checkClubniAccess(payment) : false;
+        if (allowed === null) {
+          logger.warn("Clubni join request left pending because access could not be checked");
+          return;
+        }
+        if (allowed) {
           await approveClubniAccessJoinRequest(
             ctx.telegram,
             config.clubGroupId,
@@ -177,7 +220,7 @@ export function clubniPaymentMiddleware(): MiddlewareFn<Context> {
         logger.info("Clubni group join request processed", {
           targetTelegramUserId,
           requesterTelegramUserId: request.from.id,
-          approved: decision === "approve",
+          approved: allowed,
         });
         return next();
       }
@@ -212,7 +255,12 @@ export function clubniPaymentMiddleware(): MiddlewareFn<Context> {
         config.clubniPayment.clubId,
         {
           repository: clubEventRepository,
-          sendIntro: (payment) => sendIntro(ctx, payment),
+          sendIntro: async (payment) => {
+            if (await checkClubniAccess(payment) !== true) {
+              throw new Error("Clubni access not confirmed");
+            }
+            await sendIntro(ctx, payment);
+          },
         },
       );
       logger.info("Clubni payment event processed", {
@@ -238,6 +286,15 @@ export function clubniPaymentMiddleware(): MiddlewareFn<Context> {
       "text" in message &&
       /^\/start(?:@\w+)?(?:\s|$)/i.test(message.text)
     ) {
+      const allowed = await checkClubniAccess(event);
+      if (allowed === null) {
+        await ctx.reply(ACCESS_UNAVAILABLE);
+        return;
+      }
+      if (!allowed) {
+        ctx.state.clubniAccessDenied = true;
+        return next();
+      }
       let state: Awaited<ReturnType<typeof sendOrResumeClubniOnboarding>>;
       try {
         state = await sendOrResumeClubniOnboarding(event, clubEventRepository, {
@@ -262,6 +319,7 @@ export function clubniPaymentMiddleware(): MiddlewareFn<Context> {
         `${CLUBNI_ONBOARDING_START_PREFIX}${event.subscriptionId}`
       ) {
         await ctx.answerCbQuery();
+        if (!await canContinueOnboarding(ctx, event)) return;
         await startClubniOnboarding(
           event,
           clubEventRepository,
@@ -274,6 +332,7 @@ export function clubniPaymentMiddleware(): MiddlewareFn<Context> {
         `${CLUBNI_ONBOARDING_NEXT_PREFIX}${event.subscriptionId}`
       ) {
         await ctx.answerCbQuery();
+        if (!await canContinueOnboarding(ctx, event)) return;
         try {
           await finishClubniOnboarding(
             event,
@@ -298,6 +357,7 @@ export function clubniPaymentMiddleware(): MiddlewareFn<Context> {
         message.text,
         clubEventRepository,
         (payment) => sendVideo2(ctx, payment),
+        () => canContinueOnboarding(ctx, event),
       );
       if (result !== "not_awaiting") return;
     }

@@ -111,7 +111,8 @@ export function authMiddleware(): MiddlewareFn<AuthContext> {
       }
     }
 
-    if (isBotInboxSales) {
+    // A Telegram membership can outlive the subscription until removal is processed.
+    if (isBotInboxSales || (isStartCommand(ctx) && ctx.state?.clubniAccessDenied === true)) {
       ctx.dbUser = await userRepository.upsert(
         tgId,
         ctx.from?.username,

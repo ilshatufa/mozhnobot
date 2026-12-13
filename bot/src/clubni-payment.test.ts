@@ -1,7 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ClubEvent } from "@prisma/client";
+import { config } from "./config.js";
+import { startHandler } from "./handlers/start.js";
+import { CLUB_SALES_OPENS_AT, CLUB_SALES_CLOSES_AT } from "./messages/club-sales.js";
+import { authMiddleware, type AuthContext } from "./middlewares/auth.js";
+import { clubniPaymentMiddleware } from "./middlewares/clubni-payment.js";
+import { botSettingRepository } from "./repositories/bot-setting.repository.js";
+import { clubEventRepository } from "./repositories/club-event.repository.js";
+import { clubInterestRepository } from "./repositories/club-interest.repository.js";
+import { userRepository } from "./repositories/user.repository.js";
 import {
+  CLUBNI_ONBOARDING_NEXT_PREFIX,
+  CLUBNI_ONBOARDING_START_PREFIX,
   CLUBNI_PAYMENT_WELCOME_TEXT,
   approveClubniAccessJoinRequest,
   clubniAccessInviteName,
@@ -259,6 +270,7 @@ test("runs video, answer, video and final post in order and stores the answer", 
       async () => {
         delivered.push("video2");
       },
+      async () => true,
     ),
     "saved",
   );
@@ -302,7 +314,7 @@ test("does not accept an answer before the first video or finish before the seco
     async sendIntro() {},
   });
   assert.equal(
-    await saveClubniOnboardingAnswer(payment, "Ответ", repository, async () => {}),
+    await saveClubniOnboardingAnswer(payment, "Ответ", repository, async () => {}, async () => true),
     "not_awaiting",
   );
   assert.equal(
@@ -323,7 +335,7 @@ test("does not resend the final step when completed onboarding is resumed", asyn
     async sendIntro() {},
   });
   await startClubniOnboarding(payment, repository, async () => {});
-  await saveClubniOnboardingAnswer(payment, "Ответ", repository, async () => {});
+  await saveClubniOnboardingAnswer(payment, "Ответ", repository, async () => {}, async () => true);
 
   const delivered: string[] = [];
   let createdInvites = 0;
@@ -366,4 +378,108 @@ test("does not resend the final step when completed onboarding is resumed", asyn
   );
   assert.equal(createdInvites, 1);
   assert.deepEqual(delivered, ["https://t.me/+custom-bot-invite"]);
+});
+
+test("expired payments cannot resume onboarding, send cached invitations or approve new requests", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: CLUB_SALES_OPENS_AT.getTime() });
+  const previous = { clubniPayment: config.clubniPayment, clubniSalesReport: config.clubniSalesReport };
+  t.after(() => { Object.assign(config, previous); });
+  Object.assign(config, {
+    clubniPayment: { enabled: true, clubId: payment.clubId, sourceBotTelegramId: 123n },
+    clubniSalesReport: { enabled: true, url: "https://clubni.test/internal/sales-funnel", token: "test" },
+  });
+  const repository = new MemoryClubEventRepository();
+  for (const key of ["findLatestForTarget", "findByDedupeKey", "createIfNotExists"] as const) {
+    t.mock.method(clubEventRepository, key, repository[key].bind(repository));
+  }
+  const user = { id: 1, telegramId: BigInt(payment.telegramUserId), role: "USER" };
+  t.mock.method(userRepository, "findByTelegramId", async () => user);
+  t.mock.method(userRepository, "upsert", async () => user);
+  t.mock.method(botSettingRepository, "getString", async () => null);
+  t.mock.method(clubInterestRepository, "recordOpened", async () => {});
+  const log: string[] = [];
+  let access: boolean | "error" | "invalid" = false;
+  t.mock.method(globalThis, "fetch", async (url: URL, options: RequestInit) => {
+    assert.equal(String(url), "https://clubni.test/internal/club-access");
+    assert.equal(options.method, "POST");
+    assert.equal(new Headers(options.headers).get("authorization"), "Bearer test");
+    assert.deepEqual(JSON.parse(String(options.body)), {
+      clubId: payment.clubId, subscriptionId: payment.subscriptionId, telegramUserId: payment.telegramUserId,
+    });
+    log.push("check");
+    if (access === "error") throw new Error("offline");
+    return Response.json({ allowed: access });
+  });
+  const invite = "https://t.me/+private";
+  const telegram = {
+    getChatMember: async () => ({ status: "member" }),
+    callApi: async (method: string) => log.push(method),
+    sendMessage: async (_id: number, text: string) => log.push(text),
+    sendVideo: async () => log.push("video"),
+    unbanChatMember: async () => log.push("unban"),
+    createChatInviteLink: async () => { log.push("invite"); return { invite_link: invite }; },
+    copyMessage: async () => log.push("post"),
+    approveChatJoinRequest: async () => log.push("approve"),
+    declineChatJoinRequest: async () => log.push("decline"),
+    revokeChatInviteLink: async () => log.push("revoke"),
+  };
+  const run = async (input: string, requester = payment.telegramUserId) => {
+    log.length = 0;
+    const callback = input.startsWith("clubni_onboarding:");
+    const ctx = {
+      state: {}, telegram, from: { id: requester, is_bot: false },
+      chat: { type: "private", id: requester },
+      updateType: callback ? "callback_query" : "message",
+      message: callback ? undefined : { text: input },
+      callbackQuery: callback ? { data: input } : undefined,
+      answerCbQuery: async () => {},
+      reply: async (text: string) => log.push(text),
+      update: input === "join" ? { chat_join_request: {
+        chat: { id: config.clubGroupId }, from: { id: requester },
+        invite_link: { name: clubniAccessInviteName(payment.telegramUserId), invite_link: invite },
+      } } : {},
+    } as unknown as AuthContext;
+    await clubniPaymentMiddleware()(ctx, async () => {
+      if (input.startsWith("/start")) await authMiddleware()(ctx, () => startHandler(ctx));
+    });
+    return [...log];
+  };
+  const start = CLUBNI_ONBOARDING_START_PREFIX + payment.subscriptionId;
+  const next = CLUBNI_ONBOARDING_NEXT_PREFIX + payment.subscriptionId;
+  assert.deepEqual(await run("join"), ["decline"]);
+  await deliverClubniPaymentWelcome(payment, payment.clubId, { repository, sendIntro: async () => {} });
+  assert.deepEqual(await run("/start"), ["check", "sendRichMessage"]);
+  assert.match((await run(start))[1], /нет действующей подписки/);
+  access = true;
+  assert.deepEqual(await run("/start"), ["check", CLUBNI_PAYMENT_WELCOME_TEXT]);
+  assert.deepEqual(await run(start), ["check", "video"]);
+  access = false;
+  assert.deepEqual(await run("/start clubni"), ["check", "sendRichMessage"]);
+  assert.match((await run("Ответ"))[1], /нет действующей подписки/);
+  assert.equal(await clubniOnboardingState(payment, repository), "video1");
+  access = true;
+  assert.deepEqual(await run("Ответ"), ["check", "video"]);
+  access = false;
+  assert.match((await run(next))[1], /нет действующей подписки/);
+  assert.equal(await clubniOnboardingState(payment, repository), "video2");
+  access = "error";
+  assert.match((await run("/start"))[1], /Не удалось проверить/);
+  assert.match((await run(next))[1], /Не удалось проверить/);
+  access = true;
+  assert.deepEqual(await run(next), ["check", "unban", "invite", "post"]);
+  repository.events.splice(repository.events.findIndex((e) => e.eventType === "clubni_onboarding_final"), 1);
+  access = false;
+  assert.deepEqual(await run("/start"), ["check", "sendRichMessage"]);
+  access = true;
+  assert.deepEqual(await run("/start"), ["check", "post"]);
+  assert.deepEqual(await run("join", payment.telegramUserId + 1), ["decline"]);
+  access = false;
+  assert.deepEqual(await run("join"), ["check", "decline"]);
+  access = "invalid";
+  assert.deepEqual(await run("join"), ["check"]);
+  access = true;
+  assert.deepEqual(await run("join"), ["check", "approve", "revoke"]);
+  access = false;
+  t.mock.timers.setTime(CLUB_SALES_CLOSES_AT.getTime() + 1);
+  assert.match((await run("/start"))[1], /Сейчас вход закрыт/);
 });

@@ -221,7 +221,9 @@ export async function findLatestClubniPayment(
       BigInt(telegramUserId),
     ),
   );
-  return event?.clubId === expectedClubId ? event : null;
+  return event?.clubId === expectedClubId && event.telegramUserId === telegramUserId
+    ? event
+    : null;
 }
 
 type DeliveryDependencies = {
@@ -315,12 +317,14 @@ export async function saveClubniOnboardingAnswer(
   answer: string,
   repository: OnboardingRepository,
   sendVideo2: (event: ClubniPaymentEvent) => Promise<unknown>,
-): Promise<"not_awaiting" | "duplicate" | "saved"> {
+  canContinue: () => Promise<boolean>,
+): Promise<"not_awaiting" | "duplicate" | "inactive" | "saved"> {
   if (!await hasStep(repository, event, "video1")) return "not_awaiting";
   if (await hasStep(repository, event, "answer")) return "duplicate";
 
   const normalizedAnswer = answer.trim().slice(0, 4000);
   if (!normalizedAnswer) return "not_awaiting";
+  if (!await canContinue()) return "inactive";
   await markStep(repository, event, "answer", { answer: normalizedAnswer });
   await sendVideo2(event);
   await markStep(repository, event, "video2");
