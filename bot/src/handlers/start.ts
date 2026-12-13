@@ -1,5 +1,6 @@
 import { Markup } from "telegraf";
 import { type AuthContext } from "../middlewares/auth.js";
+import { resumeClubniOnStart } from "../middlewares/clubni-payment.js";
 import { CLUB_SALES_START_MARKDOWN } from "../messages/club-sales.js";
 import { clubInterestRepository } from "../repositories/club-interest.repository.js";
 import { CLUB_WAITLIST_ACTION, sendSalesOfferIfOpen } from "./club-interest.js";
@@ -7,6 +8,7 @@ import { getHelpText } from "./help.js";
 
 export async function startHandler(ctx: AuthContext): Promise<void> {
   if (!ctx.isClubMember) {
+    if (await resumeClubniOnStart(ctx)) return;
     await clubInterestRepository.recordOpened(ctx.dbUser.id);
     if (await sendSalesOfferIfOpen(ctx, CLUB_SALES_START_MARKDOWN)) return;
 

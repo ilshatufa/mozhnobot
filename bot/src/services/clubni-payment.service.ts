@@ -166,9 +166,10 @@ async function hasStep(
   );
 }
 
-async function accessInviteUrl(
+export async function accessInviteUrl(
   repository: OnboardingRepository,
   event: ClubniPaymentEvent,
+  joinedAt?: Date | null,
 ): Promise<string | null> {
   const access = await repository.findByDedupeKey(
     stepDedupeKey(event.subscriptionId, "access"),
@@ -176,6 +177,8 @@ async function accessInviteUrl(
   if (!access?.payload || typeof access.payload !== "object" || Array.isArray(access.payload)) {
     return null;
   }
+  // Telegram links are revoked on approval. Never send a previously used one.
+  if (joinedAt && joinedAt >= access.occurredAt) return null;
   const inviteUrl = (access.payload as Record<string, unknown>).inviteUrl;
   return typeof inviteUrl === "string" && z.string().url().safeParse(inviteUrl).success
     ? inviteUrl

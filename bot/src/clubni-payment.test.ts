@@ -380,7 +380,7 @@ test("does not resend the final step when completed onboarding is resumed", asyn
   assert.deepEqual(delivered, ["https://t.me/+custom-bot-invite"]);
 });
 
-test("expired payments cannot resume onboarding, send cached invitations or approve new requests", async (t) => {
+test("start checks Telegram first and only lets guests with current subscriptions continue onboarding", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: CLUB_SALES_OPENS_AT.getTime() });
   const previous = { clubniPayment: config.clubniPayment, clubniSalesReport: config.clubniSalesReport };
   t.after(() => { Object.assign(config, previous); });
@@ -392,11 +392,11 @@ test("expired payments cannot resume onboarding, send cached invitations or appr
   for (const key of ["findLatestForTarget", "findByDedupeKey", "createIfNotExists"] as const) {
     t.mock.method(clubEventRepository, key, repository[key].bind(repository));
   }
-  const user = { id: 1, telegramId: BigInt(payment.telegramUserId), role: "USER" };
+  const user = { id: 1, telegramId: BigInt(payment.telegramUserId), role: "USER", joinedAt: null as Date | null };
   t.mock.method(userRepository, "findByTelegramId", async () => user);
   t.mock.method(userRepository, "upsert", async () => user);
   t.mock.method(botSettingRepository, "getString", async () => null);
-  t.mock.method(clubInterestRepository, "recordOpened", async () => {});
+  const opened = t.mock.method(clubInterestRepository, "recordOpened", async () => {});
   const log: string[] = [];
   let access: boolean | "error" | "invalid" = false;
   t.mock.method(globalThis, "fetch", async (url: URL, options: RequestInit) => {
@@ -411,8 +411,14 @@ test("expired payments cannot resume onboarding, send cached invitations or appr
     return Response.json({ allowed: access });
   });
   const invite = "https://t.me/+private";
+  let memberStatus = "member";
+  let membershipChecks = 0;
   const telegram = {
-    getChatMember: async () => ({ status: "member" }),
+    getChatMember: async () => {
+      membershipChecks++;
+      if (memberStatus === "error") throw new Error("Telegram unavailable");
+      return { status: memberStatus, is_member: memberStatus === "restricted" };
+    },
     callApi: async (method: string) => log.push(method),
     sendMessage: async (_id: number, text: string) => log.push(text),
     sendVideo: async () => log.push("video"),
@@ -433,21 +439,45 @@ test("expired payments cannot resume onboarding, send cached invitations or appr
       message: callback ? undefined : { text: input },
       callbackQuery: callback ? { data: input } : undefined,
       answerCbQuery: async () => {},
-      reply: async (text: string) => log.push(text),
+      reply: async (text: string, extra?: { reply_markup?: { inline_keyboard: { url?: string }[][] } }) => {
+        log.push(extra?.reply_markup?.inline_keyboard[0][0].url ?? text);
+      },
       update: input === "join" ? { chat_join_request: {
         chat: { id: config.clubGroupId }, from: { id: requester },
         invite_link: { name: clubniAccessInviteName(payment.telegramUserId), invite_link: invite },
       } } : {},
     } as unknown as AuthContext;
+    const before = membershipChecks;
     await clubniPaymentMiddleware()(ctx, async () => {
       if (input.startsWith("/start")) await authMiddleware()(ctx, () => startHandler(ctx));
     });
+    assert.equal(membershipChecks - before, input.startsWith("/start") ? 1 : 0);
     return [...log];
   };
   const start = CLUBNI_ONBOARDING_START_PREFIX + payment.subscriptionId;
   const next = CLUBNI_ONBOARDING_NEXT_PREFIX + payment.subscriptionId;
   assert.deepEqual(await run("join"), ["decline"]);
+  const memberMenu = await run("/start");
+  assert.equal(memberMenu.length, 1);
+  assert.match(memberMenu[0], /Добро пожаловать.*[\s\S]*Команды бота/);
+  assert.equal(opened.mock.callCount(), 0);
+  memberStatus = "left";
+  assert.deepEqual(await run("/start"), ["sendRichMessage"]);
+  assert.equal(opened.mock.callCount(), 1);
   await deliverClubniPaymentWelcome(payment, payment.clubId, { repository, sendIntro: async () => {} });
+  memberStatus = "member";
+  assert.deepEqual(await run("/start clubni"), memberMenu);
+  access = true;
+  assert.deepEqual(await run("/start"), memberMenu);
+  access = "error";
+  for (memberStatus of ["member", "administrator", "creator", "restricted"]) {
+    assert.deepEqual(await run("/start"), memberMenu);
+  }
+  assert.equal(opened.mock.callCount(), 1);
+  memberStatus = "error";
+  assert.match((await run("/start"))[0], /временно недоступен/);
+  memberStatus = "left";
+  access = false;
   assert.deepEqual(await run("/start"), ["check", "sendRichMessage"]);
   assert.match((await run(start))[1], /нет действующей подписки/);
   access = true;
@@ -472,6 +502,12 @@ test("expired payments cannot resume onboarding, send cached invitations or appr
   assert.deepEqual(await run("/start"), ["check", "sendRichMessage"]);
   access = true;
   assert.deepEqual(await run("/start"), ["check", "post"]);
+  assert.deepEqual(await run("/start"), ["check", invite]);
+  memberStatus = "member";
+  assert.deepEqual(await run("/start"), memberMenu);
+  user.joinedAt = new Date();
+  memberStatus = "left";
+  assert.deepEqual(await run("/start"), ["check", "unban", "invite", invite]);
   assert.deepEqual(await run("join", payment.telegramUserId + 1), ["decline"]);
   access = false;
   assert.deepEqual(await run("join"), ["check", "decline"]);
@@ -482,4 +518,6 @@ test("expired payments cannot resume onboarding, send cached invitations or appr
   access = false;
   t.mock.timers.setTime(CLUB_SALES_CLOSES_AT.getTime() + 1);
   assert.match((await run("/start"))[1], /Сейчас вход закрыт/);
+  memberStatus = "member";
+  assert.deepEqual(await run("/start"), memberMenu);
 });

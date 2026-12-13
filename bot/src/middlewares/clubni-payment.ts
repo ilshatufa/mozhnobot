@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { type Context, type MiddlewareFn } from "telegraf";
+import type { AuthContext } from "./auth.js";
 import { config } from "../config.js";
 import { logger } from "../logger.js";
 import { clubEventRepository } from "../repositories/club-event.repository.js";
@@ -13,6 +14,7 @@ import {
   CLUBNI_ONBOARDING_QUESTION,
   CLUBNI_ONBOARDING_START_PREFIX,
   CLUBNI_PAYMENT_WELCOME_TEXT,
+  accessInviteUrl,
   approveClubniAccessJoinRequest,
   createClubniAccessInvite,
   clubniAccessJoinDecision,
@@ -176,6 +178,42 @@ async function reportFinalPostError(
   );
 }
 
+// Only run for guests after authMiddleware has checked Telegram membership.
+export async function resumeClubniOnStart(ctx: AuthContext): Promise<boolean> {
+  if (!config.clubniPayment.enabled || !ctx.from || !isPrivateHumanUpdate(ctx)) return false;
+  const event = await findLatestClubniPayment(
+    ctx.from.id,
+    config.clubniPayment.clubId,
+    clubEventRepository,
+  );
+  if (!event) return false;
+  const allowed = await checkClubniAccess(event);
+  if (allowed === false) return false;
+  if (allowed === null) {
+    await ctx.reply(ACCESS_UNAVAILABLE);
+    return true;
+  }
+  try {
+    const state = await sendOrResumeClubniOnboarding(event, clubEventRepository, {
+      sendIntro: (payment) => sendIntro(ctx, payment),
+      sendQuestionReminder: (payment) => sendQuestionReminder(ctx, payment),
+      sendVideo2: (payment) => sendVideo2(ctx, payment),
+      createInvite: (payment) => createPersonalInvite(ctx, payment),
+      sendFinal: (payment, inviteUrl) => sendFinal(ctx, payment, inviteUrl),
+    });
+    if (state === "final") {
+      const url = await accessInviteUrl(clubEventRepository, event, ctx.dbUser.joinedAt)
+        ?? await createPersonalInvite(ctx, event);
+      await ctx.reply("Твоя подписка действует. Нажми кнопку, чтобы вступить в клуб.", {
+        reply_markup: { inline_keyboard: [[{ text: "Вступить в клуб", url }]] },
+      });
+    }
+  } catch (error) {
+    await reportFinalPostError(ctx, event, error);
+  }
+  return true;
+}
+
 export function clubniPaymentMiddleware(): MiddlewareFn<Context> {
   return async (ctx, next) => {
     if (!config.clubniPayment.enabled || config.clubniPayment.sourceBotTelegramId === null) {
@@ -273,44 +311,14 @@ export function clubniPaymentMiddleware(): MiddlewareFn<Context> {
     }
 
     if (!isPrivateHumanUpdate(ctx) || !ctx.from) return next();
+    const message = ctx.message;
+    if (message && "text" in message && message.text.startsWith("/")) return next();
     const event = await findLatestClubniPayment(
       ctx.from.id,
       config.clubniPayment.clubId,
       clubEventRepository,
     );
     if (!event) return next();
-
-    const message = ctx.message;
-    if (
-      message &&
-      "text" in message &&
-      /^\/start(?:@\w+)?(?:\s|$)/i.test(message.text)
-    ) {
-      const allowed = await checkClubniAccess(event);
-      if (allowed === null) {
-        await ctx.reply(ACCESS_UNAVAILABLE);
-        return;
-      }
-      if (!allowed) {
-        ctx.state.clubniAccessDenied = true;
-        return next();
-      }
-      let state: Awaited<ReturnType<typeof sendOrResumeClubniOnboarding>>;
-      try {
-        state = await sendOrResumeClubniOnboarding(event, clubEventRepository, {
-          sendIntro: (payment) => sendIntro(ctx, payment),
-          sendQuestionReminder: (payment) => sendQuestionReminder(ctx, payment),
-          sendVideo2: (payment) => sendVideo2(ctx, payment),
-          createInvite: (payment) => createPersonalInvite(ctx, payment),
-          sendFinal: (payment, inviteUrl) => sendFinal(ctx, payment, inviteUrl),
-        });
-      } catch (error) {
-        await reportFinalPostError(ctx, event, error);
-        return;
-      }
-      if (state === "final") return next();
-      return;
-    }
 
     const callbackQuery = ctx.callbackQuery;
     if (callbackQuery && "data" in callbackQuery) {
@@ -347,11 +355,7 @@ export function clubniPaymentMiddleware(): MiddlewareFn<Context> {
       }
     }
 
-    if (
-      message &&
-      "text" in message &&
-      !message.text.startsWith("/")
-    ) {
+    if (message && "text" in message) {
       const result = await saveClubniOnboardingAnswer(
         event,
         message.text,
