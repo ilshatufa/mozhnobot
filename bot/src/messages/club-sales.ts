@@ -1,4 +1,10 @@
-export const CLUB_SALES_CLOSES_AT = new Date("2026-10-18T20:59:59.000Z");
+export const CLUB_SALES_OPENS_AT = new Date("2026-12-13T15:52:24+03:00");
+export const CLUB_SALES_CLOSES_AT = new Date("2026-12-14T23:59:59.999+03:00");
+export const CLUB_SALES_OFFER_EVENT = "club_sales_offer_sent";
+const timeZone = "Europe/Moscow";
+const lastDay = CLUB_SALES_CLOSES_AT.toLocaleDateString("ru-RU", { timeZone, day: "numeric", month: "long" });
+const lastTime = CLUB_SALES_CLOSES_AT.toLocaleTimeString("ru-RU", { timeZone });
+const deadline = `по ${lastDay} включительно, до ${lastTime} МСК`;
 
 export const CLUB_SALES_START_MARKDOWN = `# Клуб «МОЖНО» открыт 🔥
 
@@ -6,7 +12,7 @@ export const CLUB_SALES_START_MARKDOWN = `# Клуб «МОЖНО» открыт
 
 Это тёплое сообщество, где делятся опытом, помогают друг другу и вместе двигаются к своим целям.
 
-<aside>Окно продаж открыто до воскресенья, 18 октября, 23:59:59 мск.</aside>
+<aside>Продажи открыты ${deadline}.</aside>
 
 Выбирай подходящий тариф — и добро пожаловать!
 
@@ -26,7 +32,7 @@ export const CLUB_SALES_WAITLIST_MARKDOWN = `# Клуб «МОЖНО» откр�
 
 Привет! У нас хорошие новости: **сейчас открыто окно продаж в клуб «МОЖНО»** 💛
 
-⏳ Войти в клуб можно **до воскресенья, 18 октября, 23:59:59 по московскому времени**.
+⏳ Войти в клуб можно **${deadline}**.
 
 Если хотелось присоединиться — выбирай подходящий тариф и заходи. Будем очень рады видеть тебя внутри!
 
@@ -57,5 +63,5 @@ export const CLUB_SALES_WAITLIST_MARKDOWN = `# Клуб «МОЖНО» откр�
 *Нужна помощь? Напиши Ирине [@irina_ilina_kzn](https://t.me/irina_ilina_kzn). Мы рядом и обязательно поможем 💛*`;
 
 export function isClubSalesOpen(now: Date = new Date()): boolean {
-  return now.getTime() <= CLUB_SALES_CLOSES_AT.getTime();
+  return now >= CLUB_SALES_OPENS_AT && now <= CLUB_SALES_CLOSES_AT;
 }

@@ -1,5 +1,12 @@
 import { Markup } from "telegraf";
+import {
+  CLUB_SALES_OFFER_EVENT,
+  CLUB_SALES_OPENS_AT,
+  CLUB_SALES_WAITLIST_MARKDOWN,
+  isClubSalesOpen,
+} from "../messages/club-sales.js";
 import { type AuthContext } from "../middlewares/auth.js";
+import { clubEventRepository } from "../repositories/club-event.repository.js";
 import { clubInterestRepository } from "../repositories/club-interest.repository.js";
 
 export const CLUB_WAITLIST_ACTION = "club_waitlist_join";
@@ -40,6 +47,24 @@ export const AVITO_GUIDE_TEXT = [
   "Деньги на цели сами себя не заработают 😁",
 ].join("\n");
 
+export async function sendSalesOfferIfOpen(ctx: AuthContext, markdown: string): Promise<boolean> {
+  const occurredAt = new Date();
+  if (ctx.isClubMember || !isClubSalesOpen(occurredAt)) return false;
+
+  await ctx.telegram.callApi("sendRichMessage" as never, {
+    chat_id: ctx.chat!.id,
+    rich_message: { markdown },
+  } as never);
+  // A returning visitor may have opened the bot months before this sale.
+  await clubEventRepository.createIfNotExists({
+    dedupeKey: `${CLUB_SALES_OFFER_EVENT}:${CLUB_SALES_OPENS_AT.toISOString()}:${ctx.dbUser.telegramId}`,
+    eventType: CLUB_SALES_OFFER_EVENT,
+    targetUserTelegramId: ctx.dbUser.telegramId,
+    occurredAt,
+  });
+  return true;
+}
+
 export async function waitlistHandler(ctx: AuthContext): Promise<void> {
   await ctx.answerCbQuery();
 
@@ -49,6 +74,10 @@ export async function waitlistHandler(ctx: AuthContext): Promise<void> {
     return;
   }
 
+  if (await sendSalesOfferIfOpen(ctx, CLUB_SALES_WAITLIST_MARKDOWN)) {
+    await ctx.editMessageReplyMarkup({ inline_keyboard: [] });
+    return;
+  }
   await clubInterestRepository.recordWaitlisted(ctx.dbUser.id);
   await ctx.editMessageReplyMarkup({ inline_keyboard: [] });
   await ctx.reply(

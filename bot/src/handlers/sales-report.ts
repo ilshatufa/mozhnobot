@@ -1,19 +1,14 @@
-import type { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { config } from "../config.js";
 import { prisma } from "../database.js";
 import { logger } from "../logger.js";
+import {
+  CLUB_SALES_CLOSES_AT,
+  CLUB_SALES_OFFER_EVENT,
+  CLUB_SALES_OPENS_AT,
+} from "../messages/club-sales.js";
 import { type AuthContext } from "../middlewares/auth.js";
 
-const SALES_CAMPAIGN_EVENT_PREFIX = "waitlist_broadcast_";
-const SALES_CAMPAIGNS = [
-  { id: "waitlist-club-launch-first30-2026-10-11", wave: "волна 1" },
-  { id: "waitlist-club-launch-next100-2026-10-12", wave: "волна 2" },
-  { id: "waitlist-club-launch-remaining-2026-10-13", wave: "волна 3" },
-  { id: "waitlist-club-launch-wave4-final-2026-10-14", wave: "волна 4" },
-  { id: "waitlist-club-launch-wave6-2026-10-17", wave: "волна 6" },
-] as const;
-const SALES_WAVE5_STARTED_AT = new Date("2026-10-14T09:01:03.988Z");
 const EXCLUDED_SALES_USER_IDS = new Set([
   "385886382", // aisylu_psy
   "6058947423", // timur_tets
@@ -28,12 +23,13 @@ const ONBOARDING_EVENTS = [
 ] as const;
 
 const reportDateFormatter = new Intl.DateTimeFormat("ru-RU", {
-  timeZone: "Asia/Yekaterinburg",
+  timeZone: "Europe/Moscow",
   day: "numeric",
   month: "long",
   year: "numeric",
   hour: "2-digit",
   minute: "2-digit",
+  second: "2-digit",
 });
 
 const percentageFormatter = new Intl.NumberFormat("ru-RU", {
@@ -46,16 +42,14 @@ type PaymentWithoutMembership = {
   firstName: string | null;
   lastName: string | null;
   paidAt: Date;
-  wave: string;
 };
 
 export type SalesReport = {
-  startedAt: Date;
-  delivered: number;
   cohort: number;
   notAuthorized: number;
   authorizedNotStarted: number;
   pending: number;
+  closedUnpaid: number;
   paid: number;
   paidAndJoined: number;
   paidWithoutMembership: PaymentWithoutMembership[];
@@ -68,7 +62,6 @@ export type SalesReport = {
 type SalesCohortEntry = {
   telegramId: bigint;
   enteredAt: Date;
-  wave: string;
 };
 
 const clubniFunnelSchema = z.object({
@@ -76,16 +69,11 @@ const clubniFunnelSchema = z.object({
   notAuthorized: z.number().int().nonnegative(),
   authorizedNotStarted: z.number().int().nonnegative(),
   pending: z.number().int().nonnegative(),
+  closedUnpaid: z.number().int().nonnegative(),
 });
 
 function escapeRichMarkdown(value: string): string {
   return value.replace(/([\\`*_{}\[\]()<>#+.!|~-])/g, "\\$1");
-}
-
-function campaignFromPayload(payload: Prisma.JsonValue | null): string | null {
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
-  const campaign = (payload as Prisma.JsonObject).campaign;
-  return typeof campaign === "string" ? campaign : null;
 }
 
 function personLink(person: PaymentWithoutMembership): string {
@@ -117,10 +105,11 @@ export function buildSalesReportMarkdown(report: SalesReport): string {
   const salesTable = [
     "| Воронка | Людей |",
     "| :--- | ---: |",
-    `| Всего в воронке B1–B6 | **${report.cohort}** |`,
+    `| Получили ссылку в боте | **${report.cohort}** |`,
     `| Не авторизовались | **${report.notAuthorized}** |`,
     `| Авторизовались, но не начали оформление | **${report.authorizedNotStarted}** |`,
-    `| Ожидают оплату — pending | **${report.pending}** |`,
+    `| Ожидают оплаты | **${report.pending}** |`,
+    `| Закрыли без оплаты | **${report.closedUnpaid}** |`,
     `| Оплатили | **${report.paid}** |`,
     `| Оплатили и вступили | **${report.paidAndJoined}** |`,
     `| Оплатили, но не вступили | **${report.paidWithoutMembership.length}** |`,
@@ -143,20 +132,20 @@ export function buildSalesReportMarkdown(report: SalesReport): string {
         "| Пользователь | Дата оплаты |",
         "| :--- | ---: |",
         ...report.paidWithoutMembership.map((person) =>
-          `| ${personLink(person)} | ${escapeRichMarkdown(`${reportDateFormatter.format(person.paidAt)} (${person.wave})`)} |`,
+          `| ${personLink(person)} | ${escapeRichMarkdown(reportDateFormatter.format(person.paidAt))} |`,
         ),
       ].join("\n")
     : [
         "**Оплатили, но не вступили · 0**",
         "",
-        "Все оплатившие вступили в клуб ✅",
+        report.paid ? "Все оплатившие вступили в клуб ✅" : "Оплат пока нет",
       ].join("\n");
 
   return [
     [
-      "**Продажи**",
+      "**Продажи клуба «МОЖНО»**",
       "",
-      `**Период:** с ${escapeRichMarkdown(reportDateFormatter.format(report.startedAt))}`,
+      `${escapeRichMarkdown(reportDateFormatter.format(CLUB_SALES_OPENS_AT))} — ${escapeRichMarkdown(reportDateFormatter.format(CLUB_SALES_CLOSES_AT))} МСК`,
     ].join("\n"),
     salesTable,
     ["**Онбординг после оплаты**", "", onboardingTable].join("\n"),
@@ -164,69 +153,43 @@ export function buildSalesReportMarkdown(report: SalesReport): string {
   ].join("\n\n\u2800\n\n");
 }
 
-async function loadSalesReport(): Promise<SalesReport | null> {
-  const campaignEvents = await prisma.clubEvent.findMany({
+async function loadSalesReport(): Promise<SalesReport> {
+  const before = new Date(CLUB_SALES_CLOSES_AT.getTime() + 1);
+  const window = { gte: CLUB_SALES_OPENS_AT, lt: before };
+  const offers = await prisma.clubEvent.findMany({
     where: {
-      eventType: { startsWith: SALES_CAMPAIGN_EVENT_PREFIX },
-      OR: SALES_CAMPAIGNS.map((campaign) => ({
-        payload: { path: ["campaign"], equals: campaign.id },
-      })),
+      occurredAt: window,
+      OR: [
+        { eventType: CLUB_SALES_OFFER_EVENT },
+        { eventType: "sales_broadcast_sent" },
+        { eventType: "sales_reminder_sent" },
+        {
+          eventType: "waitlist_broadcast_sent",
+          payload: { path: ["campaign"], string_starts_with: "waitlist-club-launch-" },
+        },
+      ],
     },
-    select: {
-      eventType: true,
-      targetUserTelegramId: true,
-      occurredAt: true,
-      payload: true,
-    },
+    select: { targetUserTelegramId: true, occurredAt: true },
     orderBy: { occurredAt: "asc" },
   });
-  const startedAt = campaignEvents.at(0)?.occurredAt;
-  if (!startedAt) return null;
-
   const cohortByTelegramId = new Map<string, SalesCohortEntry>();
-  for (const event of campaignEvents) {
-    if (event.eventType !== "waitlist_broadcast_sent" || event.targetUserTelegramId === null) continue;
-    const telegramId = String(event.targetUserTelegramId);
-    if (EXCLUDED_SALES_USER_IDS.has(telegramId)) continue;
-    const campaign = campaignFromPayload(event.payload);
-    const wave = SALES_CAMPAIGNS.find((item) => item.id === campaign)?.wave;
-    if (wave && !cohortByTelegramId.has(telegramId)) {
-      cohortByTelegramId.set(telegramId, {
-        telegramId: event.targetUserTelegramId,
-        enteredAt: event.occurredAt,
-        wave,
-      });
-    }
-  }
-  const deliveredUserIds = new Set(cohortByTelegramId.keys());
-
-  const wave5Entries = await prisma.clubInterest.findMany({
-    where: { openedAt: { gt: SALES_WAVE5_STARTED_AT } },
-    select: {
-      openedAt: true,
-      user: { select: { telegramId: true } },
-    },
-    orderBy: { openedAt: "asc" },
-  });
-  for (const entry of wave5Entries) {
-    const telegramId = String(entry.user.telegramId);
-    if (EXCLUDED_SALES_USER_IDS.has(telegramId) || cohortByTelegramId.has(telegramId)) continue;
-    cohortByTelegramId.set(telegramId, {
-      telegramId: entry.user.telegramId,
-      enteredAt: entry.openedAt,
-      wave: "волна 5",
-    });
+  for (const offer of offers) {
+    const telegramId = offer.targetUserTelegramId;
+    if (telegramId === null) continue;
+    const key = String(telegramId);
+    if (EXCLUDED_SALES_USER_IDS.has(key) || cohortByTelegramId.has(key)) continue;
+    cohortByTelegramId.set(key, { telegramId, enteredAt: offer.occurredAt });
   }
 
   const cohortEntries = [...cohortByTelegramId.values()];
   const cohortTelegramIds = cohortEntries.map((entry) => entry.telegramId);
 
-  const funnel = await loadClubniFunnel(cohortEntries);
+  const funnel = await loadClubniFunnel(cohortEntries, before);
 
   const paymentEvents = await prisma.clubEvent.findMany({
     where: {
       eventType: PAYMENT_EVENT,
-      occurredAt: { gte: startedAt },
+      occurredAt: window,
       targetUserTelegramId: { in: cohortTelegramIds },
       payload: { path: ["clubId"], equals: config.clubniPayment.clubId },
     },
@@ -269,7 +232,8 @@ async function loadSalesReport(): Promise<SalesReport | null> {
           where: {
             eventType: { in: [...ONBOARDING_EVENTS] },
             targetUserTelegramId: { in: paymentUserIds },
-            occurredAt: { gte: startedAt },
+            occurredAt: window,
+            payload: { path: ["clubId"], equals: config.clubniPayment.clubId },
           },
           select: { eventType: true, targetUserTelegramId: true },
         })
@@ -278,28 +242,27 @@ async function loadSalesReport(): Promise<SalesReport | null> {
   const usersByTelegramId = new Map(users.map((user) => [String(user.telegramId), user]));
 
   const paidWithoutMembership = [...firstPaymentByUser.values()]
-    .filter((payment) => !usersByTelegramId.get(String(payment.telegramId))?.joinedAt)
+    .filter((payment) => {
+      const joinedAt = usersByTelegramId.get(String(payment.telegramId))?.joinedAt;
+      return !joinedAt || joinedAt < payment.paidAt || joinedAt >= before;
+    })
     .map((payment) => {
       const user = usersByTelegramId.get(String(payment.telegramId));
-      const wave = cohortByTelegramId.get(String(payment.telegramId))?.wave;
-      if (!wave) throw new Error(`Sales wave is missing for Telegram ID ${payment.telegramId}`);
       return {
         telegramId: payment.telegramId,
         username: user?.username ?? null,
         firstName: user?.firstName ?? null,
         lastName: user?.lastName ?? null,
         paidAt: payment.paidAt,
-        wave,
       };
     });
 
   return {
-    startedAt,
-    delivered: deliveredUserIds.size,
     cohort: cohortEntries.length,
     notAuthorized: funnel.notAuthorized,
     authorizedNotStarted: funnel.authorizedNotStarted,
     pending: funnel.pending,
+    closedUnpaid: funnel.closedUnpaid,
     paid: firstPaymentByUser.size,
     paidAndJoined: firstPaymentByUser.size - paidWithoutMembership.length,
     paidWithoutMembership,
@@ -310,7 +273,7 @@ async function loadSalesReport(): Promise<SalesReport | null> {
   };
 }
 
-async function loadClubniFunnel(entries: SalesCohortEntry[]) {
+async function loadClubniFunnel(entries: SalesCohortEntry[], before: Date) {
   if (!config.clubniSalesReport.enabled || !config.clubniPayment.clubId) {
     throw new Error("Clubni sales report integration is not configured");
   }
@@ -322,6 +285,7 @@ async function loadClubniFunnel(entries: SalesCohortEntry[]) {
     },
     body: JSON.stringify({
       clubId: config.clubniPayment.clubId,
+      before: before.toISOString(),
       cohort: entries.map((entry) => ({
         telegramUserId: String(entry.telegramId),
         enteredAt: entry.enteredAt.toISOString(),
@@ -352,7 +316,7 @@ export async function salesReportHandler(ctx: AuthContext): Promise<void> {
     return;
   }
 
-  let report: SalesReport | null;
+  let report: SalesReport;
   try {
     report = await loadSalesReport();
   } catch (error) {
@@ -362,10 +326,5 @@ export async function salesReportHandler(ctx: AuthContext): Promise<void> {
     await ctx.reply("Не удалось получить данные Clubni. Повторите команду позже.");
     return;
   }
-  if (!report) {
-    await sendRichReport(ctx, "# Продажи\n\nДанные о кампании рассылки пока отсутствуют\\.");
-    return;
-  }
-
   await sendRichReport(ctx, buildSalesReportMarkdown(report));
 }
